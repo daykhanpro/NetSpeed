@@ -20,14 +20,8 @@ jobs:
         with:
           gradle-version: 8.13
 
-      - name: Build debug + release (arm64-v8a)
-        run: gradle assembleDebug assembleRelease --stacktrace
-
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: NetSpeedMeter-debug
-          path: build/outputs/apk/debug/*.apk
+      - name: Build release APK (arm64-v8a)
+        run: gradle assembleRelease --stacktrace
 
       - name: Upload release APK
         uses: actions/upload-artifact@v4
