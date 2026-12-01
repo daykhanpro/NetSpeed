@@ -43,6 +43,8 @@ import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -50,6 +52,7 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -80,6 +83,51 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+/** Sessiýa dowamynda Wi-Fi we mobil maglumat aýry hasaplanýar (baýt). */
+data class Totals(
+    val wifiDown: Long = 0,
+    val wifiUp: Long = 0,
+    val mobDown: Long = 0,
+    val mobUp: Long = 0,
+)
+
+/** Ölçeg birligi sazlamalary (SharedPreferences-de saklanýar). */
+object UnitSettings {
+    /** bits=false → Baýt (KB/s); bits=true → Bit (Kbps). auto=true → B/KB/MB awtomatiki. */
+    data class Value(val bits: Boolean = false, val auto: Boolean = false)
+
+    private const val PREFS = "prefs"
+    private const val KEY_BITS = "unit_bits"
+    private const val KEY_AUTO = "unit_auto"
+
+    private val _state = MutableStateFlow(Value())
+    val state: StateFlow<Value> = _state.asStateFlow()
+    private var loaded = false
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun load(context: Context) {
+        if (loaded) return
+        val p = prefs(context)
+        _state.value = Value(
+            bits = p.getBoolean(KEY_BITS, false),
+            auto = p.getBoolean(KEY_AUTO, false),
+        )
+        loaded = true
+    }
+
+    fun setBits(context: Context, bits: Boolean) {
+        _state.update { it.copy(bits = bits) }
+        prefs(context).edit().putBoolean(KEY_BITS, bits).apply()
+    }
+
+    fun setAuto(context: Context, auto: Boolean) {
+        _state.update { it.copy(auto = auto) }
+        prefs(context).edit().putBoolean(KEY_AUTO, auto).apply()
+    }
+}
+
 object SpeedRepository {
     const val MAX_POINTS = 60
 
@@ -87,8 +135,7 @@ object SpeedRepository {
         val running: Boolean = false,
         val down: Long = 0,
         val up: Long = 0,
-        val totalDown: Long = 0,
-        val totalUp: Long = 0,
+        val totals: Totals = Totals(),
         val downHistory: List<Long> = emptyList(),
         val upHistory: List<Long> = emptyList(),
     )
@@ -100,13 +147,12 @@ object SpeedRepository {
         _state.value = State(running = running)
     }
 
-    fun update(down: Long, up: Long, totalDown: Long, totalUp: Long) {
+    fun update(down: Long, up: Long, totals: Totals) {
         _state.update {
             it.copy(
                 down = down,
                 up = up,
-                totalDown = totalDown,
-                totalUp = totalUp,
+                totals = totals,
                 downHistory = (it.downHistory + down).takeLast(MAX_POINTS),
                 upHistory = (it.upHistory + up).takeLast(MAX_POINTS),
             )
@@ -114,12 +160,27 @@ object SpeedRepository {
     }
 }
 
-fun formatSpeed(bytesPerSec: Long): Pair<String, String> = when {
-    bytesPerSec < 1024L -> bytesPerSec.toString() to "B/s"
-    bytesPerSec < 1024L * 1024L ->
-        String.format(Locale.US, "%.1f", bytesPerSec / 1024.0) to "KB/s"
-    else -> String.format(Locale.US, "%.2f", bytesPerSec / 1048576.0) to "MB/s"
+/** Tizligi saýlanan birlikde görkezýär. Esasy: KB/s. */
+fun formatSpeed(bytesPerSec: Long, cfg: UnitSettings.Value): Pair<String, String> {
+    val bits = cfg.bits
+    val v = if (bits) bytesPerSec * 8.0 else bytesPerSec.toDouble()
+    val base = if (bits) 1000.0 else 1024.0
+    val (value, unit) = when {
+        cfg.auto && v < base -> v to (if (bits) "bps" else "B/s")
+        cfg.auto && v >= base * base -> v / (base * base) to (if (bits) "Mbps" else "MB/s")
+        else -> v / base to (if (bits) "Kbps" else "KB/s")
+    }
+    val text = when {
+        unit == "B/s" || unit == "bps" -> String.format(Locale.US, "%.0f", value)
+        value < 1000.0 -> String.format(Locale.US, "%.1f", value)
+        else -> String.format(Locale.US, "%.0f", value)
+    }
+    return text to unit
 }
+
+/** Jemi mukdary hemişe MB-de. */
+fun formatMB(bytes: Long): String =
+    String.format(Locale.US, "%.2f MB", bytes / 1048576.0)
 
 fun formatBytes(bytes: Long): String = when {
     bytes < 1024L -> "$bytes B"
@@ -129,11 +190,15 @@ fun formatBytes(bytes: Long): String = when {
 }
 
 /** Status bar belgisi üçin gysga san + birlik (mysal: "1.2" / "M"). */
-fun iconParts(bytesPerSec: Long): Pair<String, String> {
+fun iconParts(bytesPerSec: Long, cfg: UnitSettings.Value): Pair<String, String> {
+    val bits = cfg.bits
+    val v = if (bits) bytesPerSec * 8.0 else bytesPerSec.toDouble()
+    val base = if (bits) 1000.0 else 1024.0
+    val k = v / base
     val (value, unit) = when {
-        bytesPerSec < 1000L -> bytesPerSec.toDouble() to "B"
-        bytesPerSec < 1000L * 1024L -> bytesPerSec / 1024.0 to "K"
-        else -> bytesPerSec / 1048576.0 to "M"
+        cfg.auto && v < base -> v to (if (bits) "b" else "B")
+        k < 1000.0 -> k to (if (bits) "Kb" else "K")
+        else -> k / base to (if (bits) "Mb" else "M")
     }
     val text = if (value < 10.0) String.format(Locale.US, "%.1f", value)
     else String.format(Locale.US, "%.0f", value)
@@ -154,11 +219,12 @@ class SpeedService : Service() {
             return START_NOT_STICKY
         }
         setEnabled(this, true)
+        UnitSettings.load(this)
         createChannel()
         ServiceCompat.startForeground(
             this,
             NOTIF_ID,
-            buildNotification(0, 0, 0, 0),
+            buildNotification(0, 0, Totals(), UnitSettings.state.value),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         )
         if (job == null) {
@@ -168,35 +234,51 @@ class SpeedService : Service() {
         return START_STICKY
     }
 
+    private fun mobileRx(): Long = TrafficStats.getMobileRxBytes().coerceAtLeast(0L)
+    private fun mobileTx(): Long = TrafficStats.getMobileTxBytes().coerceAtLeast(0L)
+
     private suspend fun measureLoop() {
         val nm = getSystemService(NotificationManager::class.java)
         var lastRx = TrafficStats.getTotalRxBytes()
         var lastTx = TrafficStats.getTotalTxBytes()
+        var lastMRx = mobileRx()
+        var lastMTx = mobileTx()
         var lastTime = SystemClock.elapsedRealtime()
-        var sumDown = 0L
-        var sumUp = 0L
+        var totals = Totals()
 
         while (currentCoroutineContext().isActive) {
             delay(1000)
             val rx = TrafficStats.getTotalRxBytes()
             val tx = TrafficStats.getTotalTxBytes()
+            val mRx = mobileRx()
+            val mTx = mobileTx()
             val now = SystemClock.elapsedRealtime()
             val seconds = ((now - lastTime) / 1000.0).coerceAtLeast(0.001)
 
             val dRx = (rx - lastRx).coerceAtLeast(0)
             val dTx = (tx - lastTx).coerceAtLeast(0)
-            sumDown += dRx
-            sumUp += dTx
+            val dMRx = (mRx - lastMRx).coerceAtLeast(0).coerceAtMost(dRx)
+            val dMTx = (mTx - lastMTx).coerceAtLeast(0).coerceAtMost(dTx)
+
+            // Mobil = mobil interfeýs; Wi-Fi = galan ähli (jemi - mobil)
+            totals = Totals(
+                wifiDown = totals.wifiDown + (dRx - dMRx),
+                wifiUp = totals.wifiUp + (dTx - dMTx),
+                mobDown = totals.mobDown + dMRx,
+                mobUp = totals.mobUp + dMTx,
+            )
 
             val down = (dRx / seconds).toLong()
             val up = (dTx / seconds).toLong()
 
             lastRx = rx
             lastTx = tx
+            lastMRx = mRx
+            lastMTx = mTx
             lastTime = now
 
-            SpeedRepository.update(down, up, sumDown, sumUp)
-            nm.notify(NOTIF_ID, buildNotification(down, up, sumDown, sumUp))
+            SpeedRepository.update(down, up, totals)
+            nm.notify(NOTIF_ID, buildNotification(down, up, totals, UnitSettings.state.value))
         }
     }
 
@@ -212,9 +294,14 @@ class SpeedService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    private fun buildNotification(down: Long, up: Long, totalDown: Long, totalUp: Long): Notification {
-        val (dv, du) = formatSpeed(down)
-        val (uv, uu) = formatSpeed(up)
+    private fun buildNotification(
+        down: Long,
+        up: Long,
+        totals: Totals,
+        cfg: UnitSettings.Value,
+    ): Notification {
+        val (dv, du) = formatSpeed(down, cfg)
+        val (uv, uu) = formatSpeed(up, cfg)
 
         val openIntent = PendingIntent.getActivity(
             this, 0,
@@ -234,11 +321,15 @@ class SpeedService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val wifiLine = "Wi-Fi: ↓ ${formatMB(totals.wifiDown)}   ↑ ${formatMB(totals.wifiUp)}"
+        val mobLine = "Mobil: ↓ ${formatMB(totals.mobDown)}   ↑ ${formatMB(totals.mobUp)}"
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setDeleteIntent(reviveIntent)
-            .setSmallIcon(IconCompat.createWithBitmap(speedIcon(down)))
+            .setSmallIcon(IconCompat.createWithBitmap(speedIcon(down, cfg)))
             .setContentTitle("↓ $dv $du    ↑ $uv $uu")
-            .setContentText("Jemi: ↓ ${formatBytes(totalDown)}   ↑ ${formatBytes(totalUp)}")
+            .setContentText(wifiLine)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$wifiLine\n$mobLine"))
             .setContentIntent(openIntent)
             .addAction(0, "Duruz", stopIntent)
             .setOngoing(true)
@@ -251,7 +342,7 @@ class SpeedService : Service() {
     }
 
     /** Status bar-da tizligi görkezýän dinamiki belgi. */
-    private fun speedIcon(bytesPerSec: Long): Bitmap {
+    private fun speedIcon(bytesPerSec: Long, cfg: UnitSettings.Value): Bitmap {
         val size = 96
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(bmp)
@@ -260,7 +351,7 @@ class SpeedService : Service() {
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
-        val (number, unit) = iconParts(bytesPerSec)
+        val (number, unit) = iconParts(bytesPerSec, cfg)
 
         paint.textSize = 64f
         val w = paint.measureText(number)
@@ -325,6 +416,7 @@ class MainActivity : ComponentActivity() {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        UnitSettings.load(this)
         setContent {
             NetSpeedTheme { MainScreen() }
         }
@@ -345,6 +437,7 @@ private fun stopMeter(context: Context) {
 fun MainScreen() {
     val context = LocalContext.current
     val state by SpeedRepository.state.collectAsStateWithLifecycle()
+    val cfg by UnitSettings.state.collectAsStateWithLifecycle()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -366,6 +459,7 @@ fun MainScreen() {
                 SpeedCard(
                     label = "↓ Göçürme",
                     bytes = state.down,
+                    cfg = cfg,
                     container = MaterialTheme.colorScheme.primaryContainer,
                     content = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.weight(1f)
@@ -373,6 +467,7 @@ fun MainScreen() {
                 SpeedCard(
                     label = "↑ Ýükleme",
                     bytes = state.up,
+                    cfg = cfg,
                     container = MaterialTheme.colorScheme.tertiaryContainer,
                     content = MaterialTheme.colorScheme.onTertiaryContainer,
                     modifier = Modifier.weight(1f)
@@ -408,12 +503,12 @@ fun MainScreen() {
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Jemi (sessiýa)", style = MaterialTheme.typography.titleMedium)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("↓ ${formatBytes(state.totalDown)}", style = MaterialTheme.typography.titleLarge)
-                        Text("↑ ${formatBytes(state.totalUp)}", style = MaterialTheme.typography.titleLarge)
-                    }
+                    TotalsRow("Wi-Fi", state.totals.wifiDown, state.totals.wifiUp)
+                    TotalsRow("Mobil", state.totals.mobDown, state.totals.mobUp)
                 }
             }
+
+            UnitSettingsCard(cfg)
 
             Button(
                 onClick = {
@@ -448,14 +543,64 @@ fun MainScreen() {
 }
 
 @Composable
+fun TotalsRow(label: String, down: Long, up: Long) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = MaterialTheme.typography.labelLarge)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("↓ ${formatMB(down)}", style = MaterialTheme.typography.titleLarge)
+            Text("↑ ${formatMB(up)}", style = MaterialTheme.typography.titleLarge)
+        }
+    }
+}
+
+@Composable
+fun UnitSettingsCard(cfg: UnitSettings.Value) {
+    val context = LocalContext.current
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        )
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Ölçeg birligi", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !cfg.bits,
+                    onClick = { UnitSettings.setBits(context, false) },
+                    label = { Text("Baýt (KB/s)") }
+                )
+                FilterChip(
+                    selected = cfg.bits,
+                    onClick = { UnitSettings.setBits(context, true) },
+                    label = { Text("Bit (Kbps)") }
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Awto birlik (B → KB → MB)", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = cfg.auto,
+                    onCheckedChange = { UnitSettings.setAuto(context, it) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun SpeedCard(
     label: String,
     bytes: Long,
+    cfg: UnitSettings.Value,
     container: Color,
     content: Color,
     modifier: Modifier = Modifier,
 ) {
-    val (value, unit) = formatSpeed(bytes)
+    val (value, unit) = formatSpeed(bytes, cfg)
     Card(
         modifier = modifier,
         colors = CardDefaults.cardColors(containerColor = container, contentColor = content)
